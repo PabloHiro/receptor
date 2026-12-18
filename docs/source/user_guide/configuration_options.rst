@@ -928,6 +928,10 @@ Work Kubernetes
       - Method for connecting to worker pods: logger or tcp
       - logger
       - string
+    * - ``stdoutfile``
+      - Stream this file inside the container instead of the container's stdout. Requires ``streammethod`` to be ``logger`` and ``tail``(1) (supporting ``-c +N -F``) in the container image. The service account needs ``create pods/exec`` permission.
+      - No default value.
+      - string
     * - ``verifysignature``
       - Verify a signed work submission
       - false

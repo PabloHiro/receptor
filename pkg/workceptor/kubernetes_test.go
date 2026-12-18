@@ -6349,3 +6349,192 @@ func TestGetSleepDuration(t *testing.T) {
 		})
 	}
 }
+
+// fakeTailExecutor implements remotecommand.Executor, recording the request URL and
+// simulating the output of the exec'd tail process.
+type fakeTailExecutor struct {
+	url  *url.URL
+	data string
+	err  error
+}
+
+func (f *fakeTailExecutor) Stream(_ remotecommand.StreamOptions) error {
+	return nil
+}
+
+func (f *fakeTailExecutor) StreamWithContext(_ context.Context, opts remotecommand.StreamOptions) error {
+	if f.data != "" {
+		_, _ = opts.Stdout.Write([]byte(f.data))
+	}
+
+	return f.err
+}
+
+func setupFileStreamingMocks(t *testing.T, mockBaseWorkUnit *mock_workceptor.MockBaseWorkUnitForWorkUnit, mockNetceptor *mock_workceptor.MockNetceptorForWorkceptor, mockKubeAPI *mock_workceptor.MockKubeAPIer, w *workceptor.Workceptor, ctx context.Context, execs []*fakeTailExecutor, getPods []*corev1.Pod) {
+	t.Helper()
+	logger2 := logger.NewReceptorLogger()
+	mockNetceptor.EXPECT().GetLogger().Return(logger2).AnyTimes()
+	mockBaseWorkUnit.EXPECT().GetWorkceptor().Return(w).AnyTimes()
+	mockBaseWorkUnit.EXPECT().GetContext().Return(ctx).AnyTimes()
+	mockBaseWorkUnit.EXPECT().UpdateBasicStatus(gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
+
+	lock := &sync.RWMutex{}
+	mockBaseWorkUnit.EXPECT().GetStatusLock().Return(lock).AnyTimes()
+	kubeExtraData := &workceptor.KubeExtraData{
+		KubeNamespace: "Test_Namespace",
+		PodName:       "Test_Name",
+		StdoutFile:    "/tmp/stdout.log",
+	}
+	status := workceptor.StatusFileData{ExtraData: kubeExtraData}
+	mockBaseWorkUnit.EXPECT().GetStatusWithoutExtraData().Return(&status).AnyTimes()
+	mockBaseWorkUnit.EXPECT().GetStatusCopy().Return(status).AnyTimes()
+
+	req := (&fakerest.RESTClient{
+		NegotiatedSerializer: scheme.Codecs.WithoutConversion(),
+		GroupVersion:         corev1.SchemeGroupVersion,
+	}).Request().
+		Verb("POST").Resource("pods").Name("Test_Name").Namespace("Test_Namespace").SubResource("exec")
+	mockKubeAPI.EXPECT().SubResourceExec(gomock.Any(), gomock.Any(), gomock.Any()).Return(req).AnyTimes()
+
+	execIndex := 0
+	mockKubeAPI.EXPECT().NewSPDYExecutor(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ *rest.Config, _ string, u *url.URL) (remotecommand.Executor, error) {
+			exec := execs[execIndex%len(execs)]
+			exec.url = u
+			execIndex++
+
+			return exec, nil
+		}).Times(len(execs))
+	mockKubeAPI.EXPECT().StreamWithContext(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+		func(ctx context.Context, executor remotecommand.Executor, opts remotecommand.StreamOptions) error {
+			return executor.StreamWithContext(ctx, opts)
+		}).Times(len(execs))
+
+	getIndex := 0
+	mockKubeAPI.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, _ kubernetes.Interface, _ string, _ string, _ metav1.GetOptions) (*corev1.Pod, error) {
+			pod := getPods[getIndex%len(getPods)]
+			getIndex++
+
+			return pod, nil
+		}).Times(len(getPods))
+}
+
+func makeFileStreamingPod(state corev1.ContainerState, phase corev1.PodPhase) *corev1.Pod {
+	return &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "Test_Name", Namespace: "Test_Namespace"},
+		Status: corev1.PodStatus{
+			Phase: phase,
+			ContainerStatuses: []corev1.ContainerStatus{
+				{
+					Name:  workceptor.WorkerContainerName,
+					State: state,
+				},
+			},
+		},
+	}
+}
+
+func TestKubeFileStreaming(t *testing.T) {
+	// Set fast timeout and retry values for testing
+	os.Setenv("RECEPTOR_KUBE_TIMEOUT_START", "10ms")
+	os.Setenv("RECEPTOR_KUBE_RETRY_COUNT", "3")
+
+	t.Cleanup(func() {
+		os.Unsetenv("RECEPTOR_KUBE_TIMEOUT_START")
+		os.Unsetenv("RECEPTOR_KUBE_RETRY_COUNT")
+	})
+
+	type testCase struct {
+		name            string
+		execs           []*fakeTailExecutor
+		getPods         []*corev1.Pod
+		expectedStdout  string
+		expectStdoutErr bool
+		validateURLs    func(t *testing.T, execs []*fakeTailExecutor)
+	}
+
+	terminatedPod := makeFileStreamingPod(corev1.ContainerState{
+		Terminated: &corev1.ContainerStateTerminated{ExitCode: 0, Reason: "Completed"},
+	}, corev1.PodSucceeded)
+	runningPod := makeFileStreamingPod(corev1.ContainerState{
+		Running: &corev1.ContainerStateRunning{},
+	}, corev1.PodRunning)
+	oomPod := makeFileStreamingPod(corev1.ContainerState{
+		Terminated: &corev1.ContainerStateTerminated{ExitCode: 137, Reason: "OOMKilled"},
+	}, corev1.PodFailed)
+
+	tests := []testCase{
+		{
+			name:           "success",
+			execs:          []*fakeTailExecutor{{data: "line one\n"}},
+			getPods:        []*corev1.Pod{terminatedPod},
+			expectedStdout: "line one\n",
+			validateURLs: func(t *testing.T, execs []*fakeTailExecutor) {
+				assert.Contains(t, execs[0].url.RawQuery, "command=tail")
+				assert.Contains(t, execs[0].url.RawQuery, "command=-c")
+				assert.Contains(t, execs[0].url.RawQuery, "command=%2B1")
+				assert.Contains(t, execs[0].url.RawQuery, "command=-F")
+				assert.Contains(t, execs[0].url.RawQuery, "container=worker")
+			},
+		},
+		{
+			name: "reconnect resumes at byte offset",
+			execs: []*fakeTailExecutor{
+				{data: "first\n", err: errors.New("connection dropped")},
+				{data: "second\n"},
+			},
+			getPods:        []*corev1.Pod{runningPod, terminatedPod},
+			expectedStdout: "first\nsecond\n",
+			validateURLs: func(t *testing.T, execs []*fakeTailExecutor) {
+				// Second stream must skip the 6 bytes already written ("first\n")
+				assert.Contains(t, execs[1].url.RawQuery, "command=%2B7")
+			},
+		},
+		{
+			name:            "interrupted termination fails the unit",
+			execs:           []*fakeTailExecutor{{data: "partial\n"}},
+			getPods:         []*corev1.Pod{oomPod},
+			expectedStdout:  "partial\n",
+			expectStdoutErr: true,
+		},
+	}
+
+	for _, testCase := range tests {
+		t.Run(testCase.name, func(t *testing.T) {
+			var stdinErr error
+			var stdoutErr error
+			_, mockBaseWorkUnit, mockNetceptor, w, mockKubeAPI, ctrl, ctx := createKubernetesTestSetup(t)
+			defer ctrl.Finish()
+
+			setupFileStreamingMocks(t, mockBaseWorkUnit, mockNetceptor, mockKubeAPI, w, ctx, testCase.execs, testCase.getPods)
+
+			kw := &workceptor.KubeUnit{
+				BaseWorkUnitForWorkUnit: mockBaseWorkUnit,
+				KubeAPIWrapperInstance:  mockKubeAPI,
+			}
+
+			unitDir := t.TempDir()
+			stdout, err := workceptor.NewStdoutWriter(workceptor.FileSystem{}, unitDir)
+			assert.NoError(t, err)
+
+			wg := &sync.WaitGroup{}
+			wg.Add(1)
+			kw.KubeFileStreaming(wg, stdout, &stdinErr, &stdoutErr)
+
+			if testCase.expectStdoutErr {
+				assert.Error(t, stdoutErr)
+			} else {
+				assert.NoError(t, stdoutErr)
+			}
+
+			content, err := os.ReadFile(filepath.Join(unitDir, "stdout"))
+			assert.NoError(t, err)
+			assert.Equal(t, testCase.expectedStdout, string(content))
+
+			if testCase.validateURLs != nil {
+				testCase.validateURLs(t, testCase.execs)
+			}
+		})
+	}
+}

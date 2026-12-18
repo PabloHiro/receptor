@@ -301,6 +301,20 @@ func (mr *MockKubeAPIerMockRecorder) SubResource(arg0, arg1, arg2 any) *gomock.C
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SubResource", reflect.TypeOf((*MockKubeAPIer)(nil).SubResource), arg0, arg1, arg2)
 }
 
+// SubResourceExec mocks base method.
+func (m *MockKubeAPIer) SubResourceExec(arg0 kubernetes.Interface, arg1, arg2 string) *rest.Request {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SubResourceExec", arg0, arg1, arg2)
+	ret0, _ := ret[0].(*rest.Request)
+	return ret0
+}
+
+// SubResourceExec indicates an expected call of SubResourceExec.
+func (mr *MockKubeAPIerMockRecorder) SubResourceExec(arg0, arg1, arg2 any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SubResourceExec", reflect.TypeOf((*MockKubeAPIer)(nil).SubResourceExec), arg0, arg1, arg2)
+}
+
 // UntilWithSync mocks base method.
 func (m *MockKubeAPIer) UntilWithSync(arg0 context.Context, arg1 cache.ListerWatcher, arg2 runtime.Object, arg3 watch0.PreconditionFunc, arg4 ...watch0.ConditionFunc) (*watch.Event, error) {
 	m.ctrl.T.Helper()

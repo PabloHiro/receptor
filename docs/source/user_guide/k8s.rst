@@ -54,6 +54,27 @@ kubeitpod.yml
 
 Note: at least one of the containers in the pod spec must be named "worker". This is the container that stdin is passed into, and that stdout is retrieved from.
 
+Streaming stdout from a file
+----------------------------
+
+Normally the worker container's stdout is captured through the Kubernetes pod logs API. If you would rather have the workload write its output to a file inside the container, set ``stdoutfile`` in the ``work-kubernetes`` definition:
+
+.. code-block:: yaml
+
+    work-kubernetes:
+      - worktype: myworker
+        image: myorg/myimage
+        command: /bin/sh
+        params: "-c 'myprogram > /tmp/stdout.log'"
+        stdoutfile: /tmp/stdout.log
+
+When ``stdoutfile`` is set, Receptor opens a ``pods/exec`` stream into the worker container running ``tail -c +N -F <stdoutfile>``, where ``N`` is the amount of output already captured. This streams the file's contents into the work unit's stdout instead of the container's stdout, and resumes at the correct byte offset if the connection drops. Requirements:
+
+- ``streammethod`` must be ``logger`` (the default).
+- The container image must contain ``tail``(1) supporting ``-c +N -F`` (GNU coreutils or equivalent).
+- The service account Receptor uses must be allowed to ``create`` ``pods/exec`` resources in the namespace, in addition to the usual pod permissions.
+- When the container terminates, the kubelet stops the exec session, so any bytes the workload wrote between the last ``tail`` read and container termination may be lost. If the last bytes matter, arrange for a short delay after the workload finishes and before the container exits (for example ``... ; rc=$?; sleep 1; exit $rc``).
+
 First, we need the receptor control service running in order to be able to start a kubernetes work unit.
 
 .. code-block:: sh

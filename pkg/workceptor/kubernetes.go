@@ -73,6 +73,7 @@ type KubeExtraData struct {
 	KubeConfig    string
 	KubePod       string
 	PodName       string
+	StdoutFile    string
 }
 
 type KubeAPIer interface {
@@ -86,6 +87,7 @@ type KubeAPIer interface {
 	Watch(context.Context, kubernetes.Interface, string, metav1.ListOptions) (watch.Interface, error)
 	Delete(context.Context, kubernetes.Interface, string, string, metav1.DeleteOptions) error
 	SubResource(kubernetes.Interface, string, string) *rest.Request
+	SubResourceExec(kubernetes.Interface, string, string) *rest.Request
 	InClusterConfig() (*rest.Config, error)
 	NewDefaultClientConfigLoadingRules() *clientcmd.ClientConfigLoadingRules
 	BuildConfigFromFlags(string, string) (*rest.Config, error)
@@ -139,6 +141,10 @@ func (ku KubeAPIWrapper) SubResource(clientset kubernetes.Interface, podName str
 	return clientset.CoreV1().RESTClient().Post().Resource(kubeResourcePods).Name(podName).Namespace(podNamespace).SubResource(kubeSubResourceAttach)
 }
 
+func (ku KubeAPIWrapper) SubResourceExec(clientset kubernetes.Interface, podName string, podNamespace string) *rest.Request {
+	return clientset.CoreV1().RESTClient().Post().Resource(kubeResourcePods).Name(podName).Namespace(podNamespace).SubResource(kubeSubResourceExec)
+}
+
 func (ku KubeAPIWrapper) InClusterConfig() (*rest.Config, error) {
 	return rest.InClusterConfig()
 }
@@ -190,6 +196,7 @@ const (
 
 	kubeResourcePods      = "pods"
 	kubeSubResourceAttach = "attach"
+	kubeSubResourceExec   = "exec"
 
 	DefaultKubeTimeoutStart = 1 * time.Second
 	DefaultKubeRetryCount   = 5
@@ -685,6 +692,185 @@ mainLoop:
 			// Set successfulWrite = true after writing to stdout to track that we've successfully written during this connection session
 			successfulWrite = true
 			retryGetLogStream = retries
+		}
+	}
+}
+
+// execTailStream opens a pods/exec SPDY stream running tail(1) against stdoutFile inside the
+// worker container and copies its output into the given writer. Bytes before offset (1-based,
+// i.e. tail -c +offset semantics) are skipped, which makes reconnects byte-exact without
+// needing the timestamps the pods/log API provides. The stream runs until the container is
+// terminated, at which point the kubelet kills the tail process and the stream ends.
+func (kw *KubeUnit) execTailStream(stdoutFile, podNamespace, podName string, offset int64, stdout io.Writer) error {
+	args := []string{"tail", "-c", fmt.Sprintf("+%d", offset), "-F", stdoutFile}
+
+	req := kw.KubeAPIWrapperInstance.SubResourceExec(kw.clientset, podName, podNamespace)
+	req.VersionedParams(
+		&corev1.PodExecOptions{
+			Container: WorkerContainerName,
+			Stdout:    true,
+			Stderr:    false,
+			Stdin:     false,
+			TTY:       false,
+			Command:   args,
+		},
+		scheme.ParameterCodec,
+	)
+	exec, err := kw.KubeAPIWrapperInstance.NewSPDYExecutor(kw.config, "POST", req.URL())
+	if err != nil {
+		return err
+	}
+
+	return kw.KubeAPIWrapperInstance.StreamWithContext(kw.GetContext(), exec, remotecommand.StreamOptions{
+		Stdout: stdout,
+		Tty:    false,
+	})
+}
+
+// KubeFileStreaming streams the contents of a file inside the worker container into the work
+// unit's stdout file, as an alternative to streaming the container's stdout via pods/log.
+// It is used when ExtraData.StdoutFile is set (KubeWorkerCfg.StdoutFile).
+//
+// Resume after a dropped connection is byte-offset based: each connection starts at the
+// current size of the local stdout file, so no timestamp handling or line dedup is needed.
+// Completion is detected the same way as the log-streaming path: the stream ends (the
+// kubelet kills the exec'd tail when the container terminates) and the container state is
+// then inspected to decide between reconnecting and finishing.
+func (kw *KubeUnit) KubeFileStreaming(streamWait *sync.WaitGroup, stdout *STDoutWriter, stdinErr *error, stdoutErr *error) {
+	defer streamWait.Done()
+	ked := kw.UnredactedStatus().ExtraData.(*KubeExtraData)
+	podNamespace := ked.KubeNamespace
+	podName := ked.PodName
+
+	retries := kw.GetKubeRetryCount()
+	prevDelay, curDelay := 0, 1
+
+	for {
+		if *stdinErr != nil {
+			// failed to send stdin to pod, no need to continue
+			return
+		}
+		select {
+		case <-kw.GetContext().Done():
+			if kw.GetContext().Err() == context.Canceled &&
+				kw.Status().State != WorkStateSucceeded &&
+				kw.Status().State != WorkStateFailed &&
+				kw.Status().State != WorkStateCanceled {
+				errMsg := fmt.Sprintf("Context was canceled while streaming file %s for pod %s/%s. This is unrecoverable. Marking the job as failed and exiting.",
+					ked.StdoutFile, podNamespace, podName)
+				*stdoutErr = fmt.Errorf("%s", errMsg)
+				kw.GetWorkceptor().nc.GetLogger().Error("%s", errMsg)
+			}
+
+			return
+		default:
+		}
+
+		err := kw.execTailStream(ked.StdoutFile, podNamespace, podName, stdout.Size()+1, stdout)
+		if kw.GetContext().Err() == context.Canceled {
+			return
+		}
+		if err != nil {
+			kw.GetWorkceptor().nc.GetLogger().Warning(
+				"File stream for pod %s/%s ended with error: %s", podNamespace, podName, err)
+		}
+
+		// The stream ended. Inspect the container state to decide whether the job is done
+		// or the connection dropped and we should reconnect.
+		podDetails, kubeErr := kw.KubeAPIWrapperInstance.Get(kw.GetContext(), kw.clientset, podNamespace, podName, metav1.GetOptions{})
+		if kubeErr != nil {
+			retries--
+			if retries > 0 {
+				kw.GetWorkceptor().nc.GetLogger().Info("Error getting pod %s/%s after file stream ended: '%s', will retry %d more times.",
+					podNamespace, podName, kubeErr, retries)
+				time.Sleep(kw.GetSleepDuration(curDelay))
+				prevDelay, curDelay = GetNextFibonacciValues(prevDelay, curDelay)
+
+				continue
+			}
+			errMsg := fmt.Sprintf("Error getting pod %s/%s after file stream ended, retries exhausted. Error: %s", podNamespace, podName, kubeErr)
+			kw.GetWorkceptor().nc.GetLogger().Error("%s", errMsg)
+			*stdoutErr = fmt.Errorf("%s", errMsg)
+
+			return
+		}
+		retries = kw.GetKubeRetryCount()
+
+		var containerState corev1.ContainerState
+		foundContainer := false
+		for _, containerStatus := range podDetails.Status.ContainerStatuses {
+			if containerStatus.Name == WorkerContainerName {
+				containerState = containerStatus.State
+				foundContainer = true
+			}
+		}
+		if !foundContainer {
+			errMsg := fmt.Sprintf("Unable to find the container %s for pod %s. This is unrecoverable. Marking the job as failed and exiting", WorkerContainerName, podName)
+			kw.GetWorkceptor().nc.GetLogger().Error("%s", errMsg)
+			*stdoutErr = fmt.Errorf("%s", errMsg)
+
+			return
+		}
+
+		switch {
+		case containerState.Running != nil:
+			// Stream dropped while the container is still running (e.g. kube-apiserver
+			// closed the connection). Reconnect and resume from the current offset.
+			kw.GetWorkceptor().nc.GetLogger().Info(
+				"File stream for pod %s/%s ended while container is running, reconnecting.", podNamespace, podName)
+			time.Sleep(kw.GetSleepDuration(curDelay))
+			prevDelay, curDelay = GetNextFibonacciValues(prevDelay, curDelay)
+
+			continue
+		case containerState.Terminated != nil:
+			if containerState.Terminated.ExitCode == 0 {
+				kw.GetWorkceptor().nc.GetLogger().Info("%s/%s: %s completed successfully",
+					podNamespace, podName, WorkerContainerName)
+			} else {
+				reason := containerState.Terminated.Reason
+				// Whitelist: "Completed" and "Error" mean the program ran to completion
+				// Everything else (OOMKilled, Evicted, etc.) means execution was interrupted
+				allowedReasons := []string{"Completed", "Error"}
+				if !slices.Contains(allowedReasons, reason) {
+					kw.GetWorkceptor().nc.GetLogger().Warning("%s/%s: %s execution was interrupted, exit code: %d, terminated reason: %s and terminated message: %s",
+						podNamespace,
+						podName,
+						WorkerContainerName,
+						containerState.Terminated.ExitCode,
+						reason,
+						containerState.Terminated.Message)
+					*stdoutErr = fmt.Errorf("pod %s/%s execution interrupted: exit code: %d, terminated reason: %s, terminated message: %s",
+						podNamespace,
+						podName,
+						containerState.Terminated.ExitCode,
+						reason,
+						containerState.Terminated.Message)
+				} else {
+					kw.GetWorkceptor().nc.GetLogger().Info("%s/%s: %s completed with error, exit code: %d, terminated reason: %s and terminated message: %s",
+						podNamespace,
+						podName,
+						WorkerContainerName,
+						containerState.Terminated.ExitCode,
+						reason,
+						containerState.Terminated.Message)
+				}
+			}
+
+			return
+		default:
+			kw.GetWorkceptor().nc.GetLogger().Debug("%s is in an unexpected container state %s after file stream ended. Will retry.", podName, containerState)
+			retries--
+			if retries > 0 {
+				time.Sleep(kw.GetSleepDuration(curDelay))
+				prevDelay, curDelay = GetNextFibonacciValues(prevDelay, curDelay)
+
+				continue
+			}
+			errMsg := fmt.Sprintf("container %s of pod %s is in unknown state %s after file stream ended, retries exhausted", WorkerContainerName, podName, containerState)
+			kw.GetWorkceptor().nc.GetLogger().Error("%s", errMsg)
+			*stdoutErr = fmt.Errorf("%s", errMsg)
+
+			return
 		}
 	}
 }
@@ -1196,10 +1382,14 @@ func (kw *KubeUnit) RunWorkUsingLogger() {
 	}
 
 	stdoutWithReconnect := ShouldUseReconnect(kw)
-	if stdoutWithReconnect && stdoutErr == nil {
+	switch {
+	case ked.StdoutFile != "":
+		kw.GetWorkceptor().nc.GetLogger().Debug("streaming stdout from file %s in pod %s/%s", ked.StdoutFile, podNamespace, podName)
+		go kw.KubeFileStreaming(&streamWait, stdout, &stdinErr, &stdoutErr)
+	case stdoutWithReconnect && stdoutErr == nil:
 		kw.GetWorkceptor().nc.GetLogger().Debug("streaming stdout with reconnect support")
 		go kw.KubeLoggingWithReconnect(&streamWait, stdout, &stdinErr, &stdoutErr)
-	} else {
+	default:
 		kw.GetWorkceptor().nc.GetLogger().Debug("streaming stdout with no reconnect support")
 		go kw.kubeLoggingNoReconnect(&streamWait, stdout, &stdoutErr)
 	}
@@ -1991,6 +2181,7 @@ type KubeWorkerCfg struct {
 	AllowRuntimePod     bool   `description:"Allow passing Pod at runtime" default:"false"`
 	DeletePodOnRestart  bool   `description:"On restart, delete the pod if in pending state" default:"true"`
 	StreamMethod        string `description:"Method for connecting to worker pods: logger or tcp" default:"logger"`
+	StdoutFile          string `description:"Stream this file inside the container instead of the container's stdout (requires StreamMethod=logger and tail(1) in the image)"`
 	VerifySignature     bool   `description:"Verify a signed work submission" default:"false"`
 }
 
@@ -2010,6 +2201,7 @@ func (cfg KubeWorkerCfg) NewkubeWorker(bwu BaseWorkUnitForWorkUnit, w *Workcepto
 					KubeNamespace: cfg.Namespace,
 					KubePod:       cfg.Pod,
 					KubeConfig:    cfg.KubeConfig,
+					StdoutFile:    cfg.StdoutFile,
 				},
 			},
 		}
@@ -2066,6 +2258,9 @@ func (cfg KubeWorkerCfg) Prepare() error {
 	method := strings.ToLower(cfg.StreamMethod)
 	if method != "logger" && method != "tcp" {
 		return fmt.Errorf("stream mode must be logger or tcp")
+	}
+	if cfg.StdoutFile != "" && method != "logger" {
+		return fmt.Errorf("StdoutFile can only be used when StreamMethod is logger")
 	}
 
 	return nil
